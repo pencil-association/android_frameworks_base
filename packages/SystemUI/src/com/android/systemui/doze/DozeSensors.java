@@ -27,7 +27,10 @@ import static com.android.systemui.plugins.SensorManagerPlugin.Sensor.TYPE_WAKE_
 import android.annotation.AnyThread;
 import android.content.res.Resources;
 import android.database.ContentObserver;
+import android.graphics.Point;
 import android.hardware.Sensor;
+import android.hardware.SensorEvent;
+import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.hardware.TriggerEvent;
 import android.hardware.TriggerEventListener;
@@ -40,6 +43,7 @@ import android.os.UserHandle;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.IndentingPrintWriter;
+import android.util.Log;
 import android.view.Display;
 
 import androidx.annotation.NonNull;
@@ -108,6 +112,7 @@ public class DozeSensors {
     // Sensors
     @VisibleForTesting
     protected TriggerSensor[] mTriggerSensors;
+    private final GestureSensor mGestureSensor;
     private final ProximitySensor mProximitySensor;
 
     // Sensor callbacks
@@ -291,6 +296,24 @@ public class DozeSensors {
                         false /* requiresAod */
                 ),
         };
+        mGestureSensor = new GestureSensor(
+                findSensor(resources.getString(
+                        com.android.systemui.res.R.string.config_dozeGestureSensorType)),
+                resources.getInteger(
+                        com.android.systemui.res.R.integer.config_dozeGestureDoubleTapValue),
+                resources.getInteger(
+                        com.android.systemui.res.R.integer.config_dozeGestureFingerDownValue));
+        if (mGestureSensor.mSensor != null) {
+            // The framework double tap / UDFPS long press types may point at the same vendor
+            // sensor (so the settings show up); only GestureSensor can use it.
+            for (TriggerSensor triggerSensor : mTriggerSensors) {
+                for (int i = 0; i < triggerSensor.mSensors.length; i++) {
+                    if (mGestureSensor.mSensor.equals(triggerSensor.mSensors[i])) {
+                        triggerSensor.mSensors[i] = null;
+                    }
+                }
+            }
+        }
         if (resources.getBoolean(com.android.systemui.res.R.bool.doze_proximity_sensor_supported)) {
             setProxListening(false);  // Don't immediately start listening when we register.
             mProximitySensor.register(
@@ -324,6 +347,7 @@ public class DozeSensors {
         for (TriggerSensor triggerSensor : mTriggerSensors) {
             triggerSensor.setListening(false);
         }
+        mGestureSensor.setListening(false);
         mProximitySensor.destroy();
 
         mDevicePostureController.removeCallback(mDevicePostureCallback);
@@ -448,6 +472,10 @@ public class DozeSensors {
             }
         }
 
+        if (mGestureSensor.updateListening()) {
+            anyListening = true;
+        }
+
         if (!anyListening) {
             mSecureSettings.unregisterContentObserverAsync(mSettingsObserver);
         } else if (!mSettingRegistered) {
@@ -501,6 +529,7 @@ public class DozeSensors {
             for (TriggerSensor s : mTriggerSensors) {
                 s.updateListening();
             }
+            mGestureSensor.updateListening();
         }
     };
 
@@ -529,6 +558,7 @@ public class DozeSensors {
         for (TriggerSensor s : mTriggerSensors) {
             idpw.println("Sensor: " + s.toString());
         }
+        idpw.println("GestureSensor: " + mGestureSensor);
         idpw.println("ProxSensor: " + mProximitySensor.toString());
     }
 
@@ -1004,8 +1034,102 @@ public class DozeSensors {
                     sensor.setConfigured(udfpsLongPressConfigured());
                 }
             }
+            mGestureSensor.updateListening();
         }
     };
+
+    /**
+     * Vendor touchscreen gesture sensor that reports several gestures through a single
+     * special-trigger sensor and tells them apart by values[0] (e.g. Motorola "dt-gesture":
+     * 4 = double tap, 2 = finger down on the fingerprint sensor area, 3 = finger up).
+     * A {@link TriggerSensor} can't use it (it only works with one-shot sensors and can't filter
+     * by value), so it is listened to here and mapped to the regular double tap and UDFPS
+     * long press reasons, honouring the same settings.
+     */
+    private class GestureSensor implements SensorEventListener {
+        private final Sensor mSensor;
+        private final int mDoubleTapValue;
+        private final int mFingerDownValue;
+        private boolean mRegistered;
+
+        GestureSensor(Sensor sensor, int doubleTapValue, int fingerDownValue) {
+            mSensor = sensor;
+            mDoubleTapValue = doubleTapValue;
+            mFingerDownValue = fingerDownValue;
+        }
+
+        private boolean doubleTapEnabled() {
+            return mDoubleTapValue >= 0 && mConfig.doubleTapGestureEnabled(
+                    mSelectedUserInteractor.getSelectedUserId());
+        }
+
+        private boolean fingerDownEnabled() {
+            return mFingerDownValue >= 0 && udfpsLongPressConfigured()
+                    && (mListeningAodOnlySensors || mConfig.screenOffUdfpsEnabled(
+                            mSelectedUserInteractor.getSelectedUserId()));
+        }
+
+        /** @return whether the sensor is registered after the update */
+        boolean updateListening() {
+            setListening(mSensor != null && mListening && mListeningTouchScreenSensors
+                    && (doubleTapEnabled() || fingerDownEnabled()));
+            return mRegistered;
+        }
+
+        void setListening(boolean listen) {
+            if (mSensor == null || listen == mRegistered) {
+                return;
+            }
+            if (listen) {
+                mRegistered = mSensorManager.registerListener(this, mSensor,
+                        SensorManager.SENSOR_DELAY_NORMAL, mHandler);
+            } else {
+                mSensorManager.unregisterListener(this, mSensor);
+                mRegistered = false;
+            }
+            Log.d(TAG, "GestureSensor " + (listen ? "register" : "unregister") + " -> "
+                    + mRegistered);
+        }
+
+        @Override
+        public void onSensorChanged(SensorEvent event) {
+            if (event.values == null || event.values.length == 0) {
+                return;
+            }
+            if (SystemClock.uptimeMillis() < mDebounceFrom + 500) {
+                // The user is turning the screen off; don't turn it back on right away.
+                return;
+            }
+            final int value = (int) event.values[0];
+            if (value == mDoubleTapValue && doubleTapEnabled()) {
+                mDozeLog.traceSensor(DozeLog.REASON_SENSOR_DOUBLE_TAP);
+                mWakeLock.wrap(() -> mSensorCallback.onSensorPulse(
+                        DozeLog.REASON_SENSOR_DOUBLE_TAP, false /* sensorPerformedProxCheck */,
+                        -1, -1, event.values)).run();
+            } else if (value == mFingerDownValue && fingerDownEnabled()) {
+                final Point center = mAuthController.getUdfpsLocation();
+                if (center == null) {
+                    return;
+                }
+                final float diameter = mAuthController.getUdfpsRadius() * 2;
+                mDozeLog.traceSensor(REASON_SENSOR_UDFPS_LONG_PRESS);
+                // Same layout as the UDFPS long press sensor: x, y, unused, major, minor.
+                final float[] values = {center.x, center.y, 0, diameter, diameter};
+                mWakeLock.wrap(() -> mSensorCallback.onSensorPulse(
+                        REASON_SENSOR_UDFPS_LONG_PRESS, false /* sensorPerformedProxCheck */,
+                        center.x, center.y, values)).run();
+            }
+        }
+
+        @Override
+        public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+
+        @Override
+        public String toString() {
+            return "{sensor=" + mSensor + ", registered=" + mRegistered + ", doubleTap="
+                    + mDoubleTapValue + ", fingerDown=" + mFingerDownValue + "}";
+        }
+    }
 
     public interface Callback {
 

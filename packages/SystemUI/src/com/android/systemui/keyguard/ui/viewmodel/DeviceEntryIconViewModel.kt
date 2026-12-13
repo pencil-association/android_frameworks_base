@@ -18,8 +18,10 @@ package com.android.systemui.keyguard.ui.viewmodel
 
 import android.animation.FloatEvaluator
 import android.animation.IntEvaluator
+import android.content.Context
 import com.android.keyguard.KeyguardViewController
 import com.android.systemui.accessibility.domain.interactor.AccessibilityInteractor
+import com.android.systemui.biometrics.UdfpsTouchState
 import com.android.systemui.dagger.SysUISingleton
 import com.android.systemui.dagger.qualifiers.Application
 import com.android.systemui.deviceentry.domain.interactor.DeviceEntryInteractor
@@ -56,6 +58,9 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.stateIn
 
+/** How long the fingerprint affordance stays visible after the finger leaves the sensor. */
+private const val UDFPS_ICON_LINGER_MS = 1200L
+
 /** Models the UI state for the containing device entry icon & long-press handling view. */
 @SysUISingleton
 class DeviceEntryIconViewModel
@@ -71,8 +76,10 @@ constructor(
     private val deviceEntryInteractor: DeviceEntryInteractor,
     private val deviceEntrySourceInteractor: DeviceEntrySourceInteractor,
     accessibilityInteractor: AccessibilityInteractor,
+    @Application private val context: Context,
     @Application private val scope: CoroutineScope,
     private val sceneInteractor: Lazy<SceneInteractor>,
+    private val udfpsTouchState: UdfpsTouchState,
 ) {
     val isUdfpsSupported: StateFlow<Boolean> = deviceEntryUdfpsInteractor.isUdfpsSupported
     val udfpsLocation: StateFlow<SensorLocation?> =
@@ -164,6 +171,34 @@ constructor(
                     .onStart { emit(true) }
             }
         }
+    /** Fingerprint affordance: 0 while hidden, 1 while the finger is on the sensor. */
+    private val udfpsIconOnTouchOnly: Boolean =
+        context.resources.getBoolean(
+            com.android.systemui.res.R.bool.config_udfpsIconOnTouchOnly
+        )
+
+    val udfpsIconTouchAlpha: Flow<Float> =
+        if (!udfpsIconOnTouchOnly) {
+            flowOf(1f)
+        } else {
+            udfpsTouchState.fingerOnSensor
+                .flatMapLatest { down ->
+                    if (down) {
+                        // Finger on the sensor: show the affordance immediately.
+                        flowOf(1f)
+                    } else {
+                        // Finger lifted: keep it on screen for a moment so the user can see
+                        // where the sensor is, then hide it again.
+                        flow {
+                            delay(UDFPS_ICON_LINGER_MS)
+                            emit(0f)
+                        }
+                    }
+                }
+                .onStart { emit(0f) }
+                .distinctUntilChanged()
+        }
+
     val deviceEntryViewAlpha: Flow<Float> =
         if (SceneContainerFlag.isEnabled) {
             showDeviceEntryIcon.map { if (it) 1f else 0f }
@@ -255,10 +290,14 @@ constructor(
             }
 
     val iconType: Flow<DeviceEntryIconView.IconType> =
-        combine(deviceEntryUdfpsInteractor.isListeningForUdfps, isUnlocked) {
-            isListeningForUdfps,
-            isUnlocked ->
-            if (isListeningForUdfps) {
+        // LineageOS: si hay huella enrolada mostramos SIEMPRE el icono de huella (como el
+        // stock de Motorola), no solo cuando el controlador UDFPS esta escuchando.
+        combine(
+            deviceEntryUdfpsInteractor.isListeningForUdfps,
+            deviceEntryUdfpsInteractor.isUdfpsEnrolledAndEnabled,
+            isUnlocked,
+        ) { isListeningForUdfps, isUdfpsEnrolled, isUnlocked ->
+            if (isListeningForUdfps || isUdfpsEnrolled) {
                 if (isUnlocked) {
                     // Don't show any UI until isUnlocked=false. This covers the case
                     // when the "Power button instantly locks > 0s" or the device doesn't lock

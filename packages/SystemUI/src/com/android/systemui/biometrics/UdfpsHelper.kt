@@ -24,6 +24,9 @@ import android.graphics.PixelFormat
 import android.hardware.biometrics.BiometricRequestConstants.REASON_AUTH_KEYGUARD
 import android.hardware.biometrics.BiometricRequestConstants.RequestReason
 import android.hardware.display.DisplayManager
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemProperties
 import android.util.Log
 import android.view.Display
 import android.view.View
@@ -72,6 +75,38 @@ class UdfpsHelper(
             brightness to alpha
         }
     val maxPanelBrightness: Int = brightnessAlphaMap.keys.max()
+
+    // Dim only while the finger is down (HBM is only on during the capture).
+    private val dimOnTouch: Boolean = context.resources
+        .getBoolean(com.android.systemui.res.R.bool.config_udfpsDimOnTouch)
+    private val dimOnTouchDurationMs: Long = context.resources
+        .getInteger(com.android.systemui.res.R.integer.config_udfpsDimOnTouchDurationMs).toLong()
+    private val handler = Handler(Looper.getMainLooper())
+    // An HBM pulse is running (from finger down until the dim duration ends).
+    private var fingerDown = false
+    // The dim is actually applied; it can start later than the pulse to wait for HBM.
+    private var dimVisible = false
+    // The overlay was hidden (e.g. successful unlock) while HBM was still on: keep the
+    // dim until the pulse ends so the screen does not flash, then remove the layer.
+    private var pendingRemove = false
+    private val startTouchDim = Runnable {
+        dimVisible = true
+        applyAlphaNow()
+    }
+    private val endTouchDim = Runnable {
+        handler.removeCallbacks(startTouchDim)
+        fingerDown = false
+        dimVisible = false
+        if (pendingRemove) finishRemoveDimLayer() else applyAlphaNow()
+    }
+
+    // Live tuning without rebuilding (both measured from finger down):
+    //   persist.sys.udfps.dim_delay_ms    wait this long before dimming (HBM latency)
+    //   persist.sys.udfps.dim_duration_ms remove the dim at this point (HBM off + latency)
+    private val dimDelayMs: Long
+        get() = SystemProperties.getLong("persist.sys.udfps.dim_delay_ms", 0L).coerceAtLeast(0L)
+    private val dimDurationMs: Long
+        get() = SystemProperties.getLong("persist.sys.udfps.dim_duration_ms", dimOnTouchDurationMs)
 
     private val dimLayoutParams = WindowManager.LayoutParams(
         WindowManager.LayoutParams.TYPE_NAVIGATION_BAR_PANEL,
@@ -152,8 +187,29 @@ class UdfpsHelper(
         val adjustedBrightness =
             (currentBrightness.coerceIn(minBrightness, maxBrightness) * maxPanelBrightness).toInt()
 
-        val targetAlpha = brightnessAlphaMap[adjustedBrightness]?.div(255.0f)
-            ?: interpolateAlpha(adjustedBrightness)
+        // Linear model for panels whose HBM is a fixed luminance: the dim must bring HBM back
+        // to the current level, alpha = 1 - coef * brightness / max. Calibrate live with
+        // setprop persist.sys.udfps.dim_coef <coef>; 0 or unset uses the LUT.
+        val coef = SystemProperties.get("persist.sys.udfps.dim_coef", "0")
+            .toFloatOrNull() ?: 0f
+        // The panel response is not linear: alpha = 1 - coef * (brightness / max) ^ exp
+        val exp = SystemProperties.get("persist.sys.udfps.dim_exp", "1.0")
+            .toFloatOrNull()?.takeIf { it > 0f } ?: 1f
+        val baseAlpha = if (coef > 0f) {
+            val x = adjustedBrightness.toFloat() / maxPanelBrightness
+            1f - coef * Math.pow(x.toDouble(), exp.toDouble()).toFloat()
+        } else {
+            brightnessAlphaMap[adjustedBrightness]?.div(255.0f)
+                ?: interpolateAlpha(adjustedBrightness)
+        }
+        // Live tuning without rebuilding: setprop persist.sys.udfps.dim_scale <factor>
+        val scale = SystemProperties.get("persist.sys.udfps.dim_scale", "1.0")
+            .toFloatOrNull() ?: 1.0f
+        val targetAlpha = if (dimOnTouch && !dimVisible) {
+            0f
+        } else {
+            (baseAlpha * scale).coerceIn(0f, 1f)
+        }
 
         Log.i(TAG, "Adjusted Brightness: $adjustedBrightness, Alpha: $targetAlpha")
 
@@ -174,8 +230,69 @@ class UdfpsHelper(
     }
 
     fun removeDimLayer() {
-        windowManager.removeView(view)
+        if (dimOnTouch && fingerDown && dimDurationMs > 0) {
+            // HBM is still on: the endTouchDim timer removes the layer when the pulse ends.
+            pendingRemove = true
+            view.isVisible = true
+            applyAlphaNow()
+            return
+        }
+        finishRemoveDimLayer()
+    }
+
+    private fun finishRemoveDimLayer() {
+        handler.removeCallbacks(startTouchDim)
+        handler.removeCallbacks(endTouchDim)
+        fingerDown = false
+        dimVisible = false
+        pendingRemove = false
+        if (view.isAttachedToWindow) {
+            windowManager.removeView(view)
+        }
         displayManager.unregisterDisplayListener(displayListener)
+    }
+
+    /** Finger went down on the sensor: dim now (only with config_udfpsDimOnTouch). */
+    fun onFingerDown() {
+        if (!dimOnTouch) return
+        // With a fixed duration the dim mirrors the HBM pulse, which does not restart on
+        // the touch dropouts of the panel, so do not extend it either.
+        val duration = dimDurationMs
+        if (fingerDown && duration > 0) return
+        handler.removeCallbacks(startTouchDim)
+        handler.removeCallbacks(endTouchDim)
+        fingerDown = true
+        val delay = if (duration > 0) dimDelayMs.coerceAtMost(duration) else 0L
+        if (delay > 0) {
+            handler.postDelayed(startTouchDim, delay)
+        } else {
+            startTouchDim.run()
+        }
+        if (duration > 0) {
+            handler.postDelayed(endTouchDim, duration)
+        }
+    }
+
+    /**
+     * Finger lifted from the sensor: drop the dim (only with config_udfpsDimOnTouch).
+     * With a fixed duration the timer ends it instead: HBM is switched off asynchronously
+     * and lifting the finger early would otherwise flash the undimmed HBM screen.
+     */
+    fun onFingerUp() {
+        if (!dimOnTouch || dimDurationMs > 0) return
+        handler.removeCallbacks(endTouchDim)
+        endTouchDim.run()
+    }
+
+    private fun applyAlphaNow() {
+        alphaAnimator.cancel()
+        brightnessToAlpha()
+        if (!view.isAttachedToWindow) return
+        try {
+            windowManager.updateViewLayout(view, dimLayoutParams)
+        } catch (e: IllegalArgumentException) {
+            Log.e(TAG, "View not attached to WindowManager", e)
+        }
     }
 
     init {
@@ -205,7 +322,8 @@ class UdfpsHelper(
     private suspend fun listenForShadeTouchability(scope: CoroutineScope): Job {
         return scope.launch {
             shadeInteractor.isShadeTouchable.collect {
-                view.isVisible = it
+                // Keep the dim while an HBM pulse is running (keyguard going away on unlock).
+                view.isVisible = it || fingerDown
                 if (view.isVisible) {
                     brightnessToAlpha()
                     alphaAnimator.cancel()

@@ -48,6 +48,7 @@ import com.google.android.msdl.data.model.MSDLToken
 import com.google.android.msdl.domain.MSDLPlayer
 import kotlin.math.min
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.DisposableHandle
 
@@ -148,7 +149,11 @@ object DeviceEntryIconViewBinder {
                     }
 
                     launch("$TAG#viewModel.deviceEntryViewAlpha") {
-                        viewModel.deviceEntryViewAlpha.collect { alpha -> view.alpha = alpha }
+                        combine(
+                                viewModel.deviceEntryViewAlpha,
+                                viewModel.udfpsIconTouchAlpha,
+                            ) { alpha, touchAlpha -> alpha * touchAlpha }
+                            .collect { alpha -> view.alpha = alpha }
                     }
                 }
             }
@@ -301,7 +306,11 @@ object DeviceEntryIconViewBinder {
                     }
 
                     launch("$TAG#bgViewModel.alpha") {
-                        bgViewModel.alpha.collect { alpha ->
+                        combine(
+                                bgViewModel.alpha,
+                                viewModel.udfpsIconTouchAlpha,
+                            ) { alpha, touchAlpha -> alpha * touchAlpha * UDFPS_ICON_BG_ALPHA }
+                            .collect { alpha ->
                             bgView.alpha = alpha
                             if (enableLockscreenBlur()) {
                                 bgView.background?.alpha = (255 * alpha).toInt()
@@ -319,3 +328,6 @@ object DeviceEntryIconViewBinder {
         return disposables
     }
 }
+
+/** LineageOS: opacidad del círculo detrás del icono de huella; el stock usa #29333333 (16%). */
+private const val UDFPS_ICON_BG_ALPHA = 0.16f

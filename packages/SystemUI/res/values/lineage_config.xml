@@ -57,6 +57,20 @@
           <item>4095,0</item>
     </string-array>
 
+    <!-- UDFPS framework dimming: keep the dim layer transparent and only dim while the
+         finger is on the sensor (for devices that enable HBM only during the capture).
+         Requires config_udfpsFrameworkDimming. -->
+    <bool name="config_udfpsDimOnTouch">false</bool>
+
+    <!-- With config_udfpsDimOnTouch: how long the dim lasts after the finger goes down, in ms.
+         0 keeps it until the finger is lifted. Should match how long HBM stays on. -->
+    <integer name="config_udfpsDimOnTouchDurationMs">0</integer>
+
+    <!-- UDFPS fingerprint affordance on the keyguard: when true, the fingerprint icon (device
+         entry icon) is hidden and only fades in while a finger is on the sensor, instead of
+         being visible the whole time the lock screen is showing. -->
+    <bool name="config_udfpsIconOnTouchOnly">false</bool>
+
     <!-- Doze: does the double tap sensor need a proximity check? -->
     <bool name="doze_double_tap_proximity_check">false</bool>
 
@@ -79,4 +93,13 @@
 
     <!-- Whether to force notifications to take up the full width of the screen in landscape -->
     <bool name="config_fullWidthNotificationsInLandscape">false</bool>
+    <!-- Doze: vendor touchscreen gesture sensor (string type) that reports several gestures
+         through one special-trigger sensor, told apart by values[0]. Empty = not used. -->
+    <string name="config_dozeGestureSensorType" translatable="false"></string>
+
+    <!-- Doze: values[0] of config_dozeGestureSensorType for a double tap (wakes the device,
+         honours the double tap setting) and for a finger on the fingerprint sensor area
+         (screen-off / AOD fingerprint unlock). -1 = not reported by the sensor. -->
+    <integer name="config_dozeGestureDoubleTapValue">-1</integer>
+    <integer name="config_dozeGestureFingerDownValue">-1</integer>
 </resources>

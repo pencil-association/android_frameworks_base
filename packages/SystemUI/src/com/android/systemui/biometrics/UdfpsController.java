@@ -152,6 +152,7 @@ public class UdfpsController implements DozeReceiver, Dumpable {
     private static final long MIN_UNCHANGED_INTERACTION_LOG_INTERVAL = 50;
 
     private final Context mContext;
+    private final UdfpsTouchState mUdfpsTouchState;
     private final Execution mExecution;
     private final FingerprintManager mFingerprintManager;
     @NonNull private final LayoutInflater mInflater;
@@ -730,7 +731,8 @@ public class UdfpsController implements DozeReceiver, Dumpable {
             UserActivityNotifier userActivityNotifier,
             Lazy<WakefulnessLifecycle> wakefulnessLifecycle,
             MSDLPlayer msdlPlayer,
-            Lazy<SceneInteractor> sceneInteractorLazy) {
+            Lazy<SceneInteractor> sceneInteractorLazy,
+            @NonNull UdfpsTouchState udfpsTouchState) {
         mContext = context;
         mExecution = execution;
         mVibrator = vibrator;
@@ -800,6 +802,7 @@ public class UdfpsController implements DozeReceiver, Dumpable {
                     return Unit.INSTANCE;
                 });
         mDeviceEntryFaceAuthInteractor = deviceEntryFaceAuthInteractor;
+        mUdfpsTouchState = udfpsTouchState;
 
         final UdfpsOverlayController mUdfpsOverlayController = new UdfpsOverlayController();
         mFingerprintManager.setUdfpsOverlayController(mUdfpsOverlayController);
@@ -1114,6 +1117,10 @@ public class UdfpsController implements DozeReceiver, Dumpable {
         mFingerprintManager.onPointerDown(requestId, mSensorProps.sensorId, pointerId, x, y,
                 minor, major, orientation, time, gestureStart, isAod);
         Trace.endAsyncSection("UdfpsController.e2e.onPointerDown", 0);
+        if (isOptical()) {
+            mOverlay.onFingerDownDim();
+            mUdfpsTouchState.setFingerOnSensor(true);
+        }
 
         final View view = mOverlay.getTouchOverlay();
         if (isOptical() && view instanceof UdfpsTouchOverlay udfpsView) {
@@ -1168,9 +1175,13 @@ public class UdfpsController implements DozeReceiver, Dumpable {
                 for (Callback cb : mCallbacks) {
                     cb.onFingerUp();
                 }
+                if (mOverlay != null) {
+                    mOverlay.onFingerUpDim();
+                }
             }
         }
         mOnFingerDown = false;
+        mUdfpsTouchState.setFingerOnSensor(false);
         unconfigureDisplay(view);
         cancelAodSendFingerUpAction();
     }

@@ -30,6 +30,7 @@ import android.hardware.fingerprint.FingerprintSensorProperties.TYPE_UDFPS_ULTRA
 import android.hardware.fingerprint.IUdfpsOverlayControllerCallback
 import android.os.Build
 import android.os.RemoteException
+import android.os.SystemProperties
 import android.os.Trace
 import android.util.Log
 import android.util.RotationUtils
@@ -283,6 +284,48 @@ constructor(
         return false
     }
 
+    /**
+     * Tells vendor helpers (e.g. the daemon that drives HBM on finger down) whether a UDFPS
+     * operation is on screen, so touches over the sensor area are ignored otherwise.
+     */
+    private fun setUdfpsActiveProp(active: Boolean) {
+        try {
+            SystemProperties.set("sys.udfps.active", if (active) "1" else "0")
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Unable to set sys.udfps.active", e)
+        }
+    }
+
+    /**
+     * Tells vendor helpers that a finger is on the sensor and this overlay accepted the touch.
+     * Only set from UdfpsController.onFingerDown, which runs only when the overlay handles
+     * touches (not with the shade, QS or bouncer on top, nor without enrolled fingers), so
+     * the helper can light HBM exactly when an authentication is really being attempted.
+     */
+    private var fingerOnSensor = false
+
+    private fun setUdfpsTouchProp(down: Boolean) {
+        if (fingerOnSensor == down) return
+        fingerOnSensor = down
+        try {
+            SystemProperties.set("sys.udfps.touch", if (down) "1" else "0")
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Unable to set sys.udfps.touch", e)
+        }
+    }
+
+    /** Finger down on the sensor, for touch-only framework dimming. */
+    fun onFingerDownDim() {
+        setUdfpsTouchProp(true)
+        udfpsHelper?.onFingerDown()
+    }
+
+    /** Finger lifted from the sensor, for touch-only framework dimming. */
+    fun onFingerUpDim() {
+        setUdfpsTouchProp(false)
+        udfpsHelper?.onFingerUp()
+    }
+
     private fun addViewNowOrLater(view: View, animation: UdfpsAnimationViewController<*>?) {
         udfpsHelper?.addDimLayer()
         addViewRunnable =
@@ -292,6 +335,7 @@ constructor(
                     Log.d(TAG, "adding view=$view")
                 }
                 windowManager.addView(view, coreLayoutParams.updateDimensions(animation))
+                setUdfpsActiveProp(true)
             }
         if (powerInteractor.detailedWakefulness.value.isAwake()) {
             // Device is awake, so we add the view immediately.
@@ -341,7 +385,9 @@ constructor(
         udfpsDisplayModeProvider.disable(null)
         if (wasShowing) {
             udfpsHelper?.removeDimLayer()
+            setUdfpsActiveProp(false)
         }
+        setUdfpsTouchProp(false)
         getTouchOverlay()?.apply {
             if (this.parent != null) {
                 if (Build.IS_DEBUGGABLE) {
